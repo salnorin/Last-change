@@ -129,6 +129,15 @@ enum Cmd {
     Block { key: String },
     /// Show ledger stats and Merkle root.
     Status,
+    /// Mine EST to a one-time key only this wallet can recognize. No operator share.
+    Mine {
+        /// How many blocks to mine.
+        #[arg(long, default_value_t = 1)]
+        blocks: u64,
+        /// Circuit target. Default follows the chain. Clamped to 4..=22.
+        #[arg(long)]
+        bits: Option<u32>,
+    },
     /// Local block explorer (genesis + tip, circuit details).
     #[cfg(feature = "full")]
     Explorer {
@@ -227,12 +236,36 @@ pub(crate) fn save_wallet(dir: &std::path::Path, id: &Identity, encrypt: bool) -
             seed_path(dir).display()
         );
     }
-    let chain = LocalChain::from_genesis();
-    chain.save(dir)?;
+    if !dir.join("chain.json").exists() {
+        LocalChain::from_genesis().save(dir)?;
+    }
+    let chain = LocalChain::load_or_init(dir)?;
     show_id(id);
     println!("chain tip  {} (height {})", chain.tip_hash, chain.height);
     println!("genesis    {}", chain.genesis_hash);
     Ok(())
+}
+
+/// Write a new unencrypted wallet. Returns the words once. Does not print them.
+pub(crate) fn create_unencrypted_wallet(dir: &std::path::Path, words: usize) -> Result<String> {
+    if ![12, 15, 18, 21, 24].contains(&words) {
+        bail!("--words must be a BIP39 length: 12, 15, 18, 21 or 24 (24 recommended)");
+    }
+    if keystore_path(dir).exists() || seed_path(dir).exists() {
+        bail!("a wallet already exists in {}", dir.display());
+    }
+    let (mnemonic, id) = Identity::generate_mnemonic(words)?;
+    write_private(
+        &seed_path(dir),
+        &serde_json::to_string_pretty(&serde_json::json!({
+            "version": 1, "master": hex::encode(id.master_bytes()), "pseudonym": id.pseudonym(),
+            "warning": "UNENCRYPTED. Anyone with this file controls this identity. Back up your words instead."
+        }))?,
+    )?;
+    if !dir.join("chain.json").exists() {
+        LocalChain::from_genesis().save(dir)?;
+    }
+    Ok(mnemonic)
 }
 
 pub(crate) fn wallet_new(dir: &std::path::Path, words: usize, encrypt: bool) -> Result<()> {
@@ -376,10 +409,20 @@ async fn main() -> Result<()> {
         | Cmd::Wallet {
             cmd: Some(WalletCmd::Show),
         } => {
-            show_id(&load_id(&cli.dir)?);
+            let id = load_id(&cli.dir)?;
+            show_id(&id);
             let chain = LocalChain::load_or_init(&cli.dir)?;
             println!("chain tip  {} (height {})", chain.tip_hash, chain.height);
             println!("genesis    {}", chain.genesis_hash);
+            println!(
+                "EST        {}  (one-time outputs; the long-term key is not on the chain)",
+                chain.balance_of_master(&id.master_bytes())
+            );
+            println!(
+                "next       {} EST at {} bits",
+                lc_chain::block_reward(chain.height + 1),
+                chain.next_bits()
+            );
         }
         Cmd::Wallet {
             cmd: Some(WalletCmd::Export),
@@ -532,6 +575,30 @@ async fn main() -> Result<()> {
             led.block(&key)?;
             println!("blocked {key}");
         }
+        Cmd::Mine { blocks, bits } => {
+            let id = load_id(&cli.dir)?;
+            let mut chain = LocalChain::load_or_init(&cli.dir)?;
+            let n = blocks.clamp(1, 1000);
+            for _ in 0..n {
+                let target = bits
+                    .unwrap_or_else(|| chain.next_bits())
+                    .clamp(4, lc_chain::MAX_BITS);
+                let parent = chain.blocks.last().map(|b| b.header.time).unwrap_or(0);
+                let block = chain.mine_on_tip(
+                    &id.master_bytes(),
+                    target,
+                    now().max(parent.saturating_add(1)),
+                )?;
+                let reward = block.coinbase.value;
+                chain.append(block)?;
+                println!(
+                    "mined height {}  +{reward} EST  balance {}",
+                    chain.height,
+                    chain.balance_of_master(&id.master_bytes())
+                );
+            }
+            chain.save(&cli.dir)?;
+        }
         Cmd::Status => println!("entries {}\nmerkle_root {}", led.len()?, led.merkle_root()?),
         #[cfg(feature = "full")]
         Cmd::Explorer { http } => {
@@ -544,23 +611,32 @@ async fn main() -> Result<()> {
             use std::sync::{Arc, Mutex};
             let (ctx, crx) = tokio::sync::mpsc::channel(256);
             let (etx, mut erx) = tokio::sync::mpsc::channel(256);
+            let listen_addr = listen.parse().context("bad listen address")?;
             tokio::spawn(async move {
-                if let Err(e) = lc_net::run(listen.parse().unwrap(), crx, etx).await {
+                if let Err(e) = lc_net::run(listen_addr, crx, etx).await {
                     eprintln!("net error: {e:?}");
                 }
             });
             for d in dial {
                 ctx.send(Command::Dial(d.parse()?)).await?;
             }
+            let existing = if keystore_path(&cli.dir).exists() || seed_path(&cli.dir).exists() {
+                Some(Arc::new(load_id(&cli.dir)?))
+            } else {
+                None
+            };
             let st = api::AppState {
                 ledger: Arc::new(Mutex::new(led)),
-                id: Arc::new(load_id(&cli.dir)?),
+                id: Arc::new(Mutex::new(existing)),
+                dir: cli.dir.clone(),
+                chain: Arc::new(Mutex::new(LocalChain::load_or_init(&cli.dir)?)),
+                mining: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 stamp_bits: cli.stamp_bits,
                 net: ctx.clone(),
                 events: tokio::sync::broadcast::channel(256).0,
             };
             let tcp = tokio::net::TcpListener::bind(&http).await?;
-            println!("http http://{}", tcp.local_addr()?);
+            println!("http http://{}/wallet", tcp.local_addr()?);
             let app = api::router(st.clone());
             tokio::spawn(async move { axum::serve(tcp, app).await });
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
@@ -590,8 +666,9 @@ async fn main() -> Result<()> {
             use lc_net::{Command, Event};
             let (ctx, crx) = tokio::sync::mpsc::channel(256);
             let (etx, mut erx) = tokio::sync::mpsc::channel(256);
+            let listen_addr = listen.parse().context("bad listen address")?;
             tokio::spawn(async move {
-                if let Err(e) = lc_net::run(listen.parse().unwrap(), crx, etx).await {
+                if let Err(e) = lc_net::run(listen_addr, crx, etx).await {
                     eprintln!("net error: {e:?}");
                 }
             });

@@ -1,5 +1,6 @@
-//! Zero-value TESTNET genesis and local tip state.
-//! Coinbase value is ALWAYS 0. No balances, rewards, or transfers.
+//! Testnet chain. Genesis coinbase stays 0 and its 50 EST burn can never be spent.
+//! Later blocks pay `block_reward(height)` EST only to the key that mined them.
+//! This crate does not move coins between people, escrow anything, or custody keys.
 
 use circuit_pow::{leading_zero_bits, Program, SCRATCH_WORDS};
 use lc_core::{verify_bytes, Identity};
@@ -14,8 +15,15 @@ pub const GENESIS_HEADLINE: &str =
     "btc_height=971010 tip=000000000000000000018dd13274c1a60d382ad2a10e4b6aa175c5cb3f1035d1";
 pub const GENESIS_BITS: u32 = 16;
 pub const DOMAIN: &str = "lastchange-testnet-block-v1";
-/// HARDCODED. Asserted in tests.
+/// Spendable value of the genesis coinbase. Asserted in tests. Not a spendable premine.
 pub const COINBASE_VALUE: u64 = 0;
+/// EST paid to the miner of block 1, then halved every `HALVING_EVERY` blocks.
+pub const INITIAL_REWARD: u64 = 50;
+pub const HALVING_EVERY: u64 = 525_600;
+pub const TARGET_BLOCK_SECS: u64 = 120;
+/// CPU miners stay in this window. 22 bits is about two minutes at ~140k circuit-hashes/s.
+pub const MIN_BITS: u32 = 8;
+pub const MAX_BITS: u32 = 22;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ChainError {
@@ -27,6 +35,10 @@ pub enum ChainError {
     BadCoinbase,
     #[error("genesis outputs are unspendable")]
     GenesisUnspendable,
+    #[error("block does not extend the tip")]
+    BadLink,
+    #[error("block time is not after its parent")]
+    BadTime,
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
     #[error("json: {0}")]
@@ -75,6 +87,52 @@ pub fn genesis_burn_script() -> String {
         "burn:{}",
         hex::encode(Sha256::digest(msg_trimmed().as_bytes()))
     )
+}
+
+/// EST paid to the miner of `height`. Height 0 is genesis and pays nothing.
+pub fn block_reward(height: u64) -> u64 {
+    if height == 0 {
+        return 0;
+    }
+    let era = (height - 1) / HALVING_EVERY;
+    if era >= 63 {
+        return 0;
+    }
+    INITIAL_REWARD >> era
+}
+
+/// One-time child seed for the coinbase at `height`. Not a reused identity.
+pub fn onetime_master(master: &[u8; 32], height: u64) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"lastchange-onetime-v1");
+    hasher.update(master);
+    hasher.update(height.to_le_bytes());
+    hasher.finalize().into()
+}
+
+pub fn onetime_identity(master: &[u8; 32], height: u64) -> Identity {
+    Identity::from_master(&onetime_master(master, height))
+}
+
+fn legal_reward(value: u64) -> bool {
+    if value == 0 {
+        return true;
+    }
+    let mut reward = INITIAL_REWARD;
+    while reward > 0 {
+        if value == reward {
+            return true;
+        }
+        reward >>= 1;
+    }
+    false
+}
+
+fn bits_from_work(work: u128) -> u32 {
+    if work <= 1 {
+        return 1;
+    }
+    127 - work.leading_zeros()
 }
 
 /// Consensus rule: outputs created by the genesis block are never added to any
@@ -169,18 +227,24 @@ impl Header {
 
 impl Block {
     pub fn validate(&self) -> Result<(), ChainError> {
-        if self.coinbase.value != COINBASE_VALUE {
-            return Err(ChainError::BadCoinbase);
-        }
-        if !self.coinbase.flag.contains("value: disabled") {
-            return Err(ChainError::BadCoinbase);
-        }
         let is_genesis = self.header.prev == "0".repeat(64);
-        match (&self.coinbase.burn, is_genesis) {
-            (None, false) => {}
-            (Some(b), true)
-                if b.amount_est == GENESIS_BURN_EST && b.script == genesis_burn_script() => {}
-            _ => return Err(ChainError::BadCoinbase),
+        if is_genesis {
+            if self.coinbase.value != COINBASE_VALUE {
+                return Err(ChainError::BadCoinbase);
+            }
+            if !self.coinbase.flag.contains("value: disabled") {
+                return Err(ChainError::BadCoinbase);
+            }
+            match &self.coinbase.burn {
+                Some(b)
+                    if b.amount_est == GENESIS_BURN_EST && b.script == genesis_burn_script() => {}
+                _ => return Err(ChainError::BadCoinbase),
+            }
+        } else if self.coinbase.burn.is_some()
+            || !self.coinbase.flag.contains("est-reward")
+            || !legal_reward(self.coinbase.value)
+        {
+            return Err(ChainError::BadCoinbase);
         }
         self.header.verify_pow()?;
         self.header.verify_sig()?;
@@ -280,6 +344,119 @@ impl LocalChain {
     pub fn block_by_hash(&self, hash: &str) -> Option<&Block> {
         self.blocks.iter().find(|b| b.header.hash() == hash)
     }
+
+    /// Sum of coinbases paid to this exact one-time key. Genesis pays nothing.
+    pub fn balance_of(&self, miner_ed: &str) -> u64 {
+        self.blocks
+            .iter()
+            .enumerate()
+            .filter(|(height, block)| *height > 0 && block.header.miner_ed == miner_ed)
+            .map(|(_, block)| block.coinbase.value)
+            .sum()
+    }
+
+    /// Sum of this wallet's one-time coinbases. The long-term key is not on the chain.
+    pub fn balance_of_master(&self, master: &[u8; 32]) -> u64 {
+        self.blocks
+            .iter()
+            .enumerate()
+            .skip(1)
+            .filter(|(height, block)| {
+                onetime_identity(master, *height as u64).public_hex() == block.header.miner_ed
+            })
+            .map(|(_, block)| block.coinbase.value)
+            .sum()
+    }
+
+    /// Next proof-of-work target, clamped so a normal CPU can still find blocks.
+    pub fn next_bits(&self) -> u32 {
+        let work: Vec<u128> = self
+            .blocks
+            .iter()
+            .map(|block| 1u128 << block.header.bits.min(40))
+            .collect();
+        let times: Vec<u64> = self.blocks.iter().map(|block| block.header.time).collect();
+        let next = circuit_pow::lwma_next(&times, &work, TARGET_BLOCK_SECS);
+        bits_from_work(next).clamp(MIN_BITS, MAX_BITS)
+    }
+
+    /// Build and mine the next block. The subsidy goes to a one-time key derived
+    /// from `master`. The long-term key is not written on the block.
+    pub fn mine_on_tip(
+        &self,
+        master: &[u8; 32],
+        bits: u32,
+        time: u64,
+    ) -> Result<Block, ChainError> {
+        let parent = self.blocks.last().expect("chain has genesis");
+        if time <= parent.header.time {
+            return Err(ChainError::BadTime);
+        }
+        let height = self.height + 1;
+        let id = onetime_identity(master, height);
+        let reward = block_reward(height);
+        let msg = format!("est-reward height {height}");
+        let merkle = hex::encode(Sha256::digest(
+            format!("coinbase|{reward}|{msg}|{}", id.public_hex()).as_bytes(),
+        ));
+        let mut hdr = Header {
+            version: 1,
+            prev: self.tip_hash.clone(),
+            merkle_root: merkle,
+            time,
+            bits,
+            nonce: 0,
+            circuit_seed: hex::encode(Sha256::digest(
+                format!("lc-seed|{height}|{}", self.tip_hash).as_bytes(),
+            )),
+            miner_ed: id.public_hex(),
+            miner_pq: id.pq_public_hex(),
+            sig: String::new(),
+            pq_sig: String::new(),
+        };
+        let (sig, pq) = id.sign_bytes(DOMAIN, &hdr.preimage());
+        hdr.sig = sig;
+        hdr.pq_sig = pq;
+        let prog = Program::generate(hdr.pow_seed());
+        let mut scratch = Box::new([0u64; SCRATCH_WORDS]);
+        hdr.nonce = (0u64..)
+            .find(|&n| leading_zero_bits(&prog.hash(n, &mut scratch)) >= bits)
+            .expect("a finite nonce satisfies the target");
+        Ok(Block {
+            header: hdr,
+            coinbase: Coinbase {
+                value: reward,
+                flag: "est-reward".into(),
+                msg,
+                burn: None,
+            },
+        })
+    }
+
+    /// Accept a block only if it extends this tip and pays exactly the schedule.
+    pub fn append(&mut self, block: Block) -> Result<(), ChainError> {
+        let height = self.height + 1;
+        if block.header.prev != self.tip_hash {
+            return Err(ChainError::BadLink);
+        }
+        let parent_time = self.blocks.last().expect("chain has genesis").header.time;
+        if block.header.time <= parent_time {
+            return Err(ChainError::BadTime);
+        }
+        if block.coinbase.value != block_reward(height)
+            || block.coinbase.burn.is_some()
+            || !block.coinbase.flag.contains("est-reward")
+        {
+            return Err(ChainError::BadCoinbase);
+        }
+        block.header.verify_pow()?;
+        block.header.verify_sig()?;
+        let hash = block.header.hash();
+        self.blocks.push(block);
+        self.height = height;
+        self.tip_hash = hash;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -331,5 +508,81 @@ mod tests {
         let c = LocalChain::from_genesis();
         assert_eq!(c.height, 0);
         assert_eq!(c.tip_hash, genesis_hash());
+        assert_eq!(c.balance_of("no-one"), 0);
+    }
+
+    #[test]
+    fn reward_schedule_halves() {
+        assert_eq!(block_reward(0), 0);
+        assert_eq!(block_reward(1), 50);
+        assert_eq!(block_reward(HALVING_EVERY), 50);
+        assert_eq!(block_reward(HALVING_EVERY + 1), 25);
+    }
+
+    /// Mine 100 blocks. Each pass checks linkage, subsidy, signature target and balance.
+    #[test]
+    fn bug_loop_one_hundred_blocks() {
+        let id = Identity::from_master(&[9u8; 32]);
+        let other = Identity::from_master(&[3u8; 32]);
+        let mut chain = LocalChain::from_genesis();
+        let mut bugs = Vec::new();
+        for n in 1..=100u64 {
+            let time = GENESIS_TIME + n;
+            let block = match chain.mine_on_tip(&id.master_bytes(), 4, time) {
+                Ok(block) => block,
+                Err(e) => {
+                    bugs.push(format!("mine {n}: {e}"));
+                    break;
+                }
+            };
+            let once = onetime_identity(&id.master_bytes(), n);
+            if block.header.miner_ed != once.public_hex() {
+                bugs.push(format!("payee {n}"));
+            }
+            if block.header.miner_ed == id.public_hex()
+                || block.header.miner_pq == id.pq_public_hex()
+            {
+                bugs.push(format!("long-term key written on block {n}"));
+            }
+            if block.coinbase.value != block_reward(n) {
+                bugs.push(format!("subsidy {n}: {}", block.coinbase.value));
+            }
+            if block.header.pq_sig.len() < 64 || block.header.sig.is_empty() {
+                bugs.push(format!("missing hybrid signature at {n}"));
+            }
+            let mut bare = block.clone();
+            bare.header.pq_sig.clear();
+            if bare.validate().is_ok() {
+                bugs.push(format!("block accepted without ML-DSA at {n}"));
+            }
+            let mut stolen = block.clone();
+            stolen.coinbase.value = stolen.coinbase.value.saturating_add(1);
+            if chain.append(stolen).is_ok() {
+                bugs.push(format!("inflated subsidy accepted at {n}"));
+            }
+            if let Err(e) = chain.append(block) {
+                bugs.push(format!("append {n}: {e}"));
+                break;
+            }
+            if chain.height != n || chain.blocks.len() != n as usize + 1 {
+                bugs.push(format!("height {n}"));
+            }
+            if chain.blocks[n as usize].header.prev != chain.blocks[n as usize - 1].header.hash() {
+                bugs.push(format!("link {n}"));
+            }
+            if validate_spend_ref(&chain.genesis_hash).is_ok() {
+                bugs.push(format!("genesis became spendable at {n}"));
+            }
+        }
+        assert!(bugs.is_empty(), "{bugs:?}");
+        let seen: std::collections::HashSet<_> = chain
+            .blocks
+            .iter()
+            .skip(1)
+            .map(|block| block.header.miner_ed.clone())
+            .collect();
+        assert_eq!(seen.len(), 100, "one-time keys must not repeat");
+        assert_eq!(chain.balance_of_master(&id.master_bytes()), 50 * 100);
+        assert_eq!(chain.balance_of_master(&other.master_bytes()), 0);
     }
 }

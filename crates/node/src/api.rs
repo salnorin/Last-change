@@ -14,6 +14,8 @@ use lc_core::*;
 use lc_ledger::Ledger;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{broadcast, mpsc};
 use tower_http::services::ServeDir;
@@ -21,7 +23,11 @@ use tower_http::services::ServeDir;
 #[derive(Clone)]
 pub struct AppState {
     pub ledger: Arc<Mutex<Ledger>>,
-    pub id: Arc<Identity>,
+    /// Long-term wallet. It stays on this device and is not written onto new blocks.
+    pub id: Arc<Mutex<Option<Arc<Identity>>>>,
+    pub dir: PathBuf,
+    pub chain: Arc<Mutex<lc_chain::LocalChain>>,
+    pub mining: Arc<AtomicBool>,
     pub stamp_bits: u32,
     pub net: mpsc::Sender<lc_net::Command>,
     pub events: broadcast::Sender<String>,
@@ -49,8 +55,15 @@ impl AppState {
         }
         Ok(new)
     }
+    fn signer(&self) -> Result<Arc<Identity>, (StatusCode, String)> {
+        self.id
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| err("no wallet; open /wallet"))
+    }
     async fn seal(&self, p: Payload) -> R {
-        let (id, bits) = (self.id.clone(), self.stamp_bits);
+        let (id, bits) = (self.signer()?, self.stamp_bits);
         let env = tokio::task::spawn_blocking(move || id.seal(&p, bits))
             .await
             .map_err(err)?;
@@ -80,15 +93,39 @@ pub fn router(st: AppState) -> Router {
         .route("/api/report", post(report))
         .route("/api/envelope", post(envelope))
         .route("/api/stamp", post(stamp))
+        .route(
+            "/wallet",
+            get(|| async { Html(include_str!("../../../web/wallet.html")) }),
+        )
+        .route("/api/est", get(est_status))
+        .route("/api/wallet", post(wallet_create))
+        .route("/api/mine", post(mine_once))
+        .route("/api/mine/start", post(mine_start))
+        .route("/api/mine/stop", post(mine_stop))
+        .route("/api/notify", get(notify_get).post(notify_set))
         .route("/ws", get(ws))
         .with_state(st)
 }
 
 async fn whoami(State(s): State<AppState>) -> Json<Value> {
-    Json(
-        json!({"pseudonym": s.id.pseudonym(), "pubkey": s.id.public_hex(), "ml_dsa_65": s.id.pq_public_hex(),
-        "kem": s.id.kem_public(), "stamp_bits": s.stamp_bits}),
-    )
+    let guard = s.id.lock().unwrap();
+    match guard.as_ref() {
+        Some(id) => Json(json!({
+            "has_wallet": true,
+            "pseudonym": id.pseudonym(),
+            "pubkey": id.public_hex(),
+            "ml_dsa_65": id.pq_public_hex(),
+            "kem": id.kem_public(),
+            "stamp_bits": s.stamp_bits
+        })),
+        None => Json(json!({
+            "has_wallet": false,
+            "pseudonym": "",
+            "pubkey": "",
+            "ml_dsa_65": "",
+            "stamp_bits": s.stamp_bits
+        })),
+    }
 }
 
 #[derive(Deserialize)]
@@ -219,7 +256,7 @@ struct BuyerReq {
     buyer: String,
 }
 async fn accept(State(s): State<AppState>, Json(r): Json<BuyerReq>) -> R {
-    if get_entry(&s, &r.listing_id)?.author != s.id.public_hex() {
+    if get_entry(&s, &r.listing_id)?.author != s.signer()?.public_hex() {
         return Err(err("not your listing"));
     }
     s.seal(Payload::DealAccept(DealAccept {
@@ -230,7 +267,7 @@ async fn accept(State(s): State<AppState>, Json(r): Json<BuyerReq>) -> R {
     .await
 }
 async fn complete(State(s): State<AppState>, Json(r): Json<BuyerReq>) -> R {
-    if get_entry(&s, &r.listing_id)?.author != s.id.public_hex() {
+    if get_entry(&s, &r.listing_id)?.author != s.signer()?.public_hex() {
         return Err(err("not your listing"));
     }
     s.seal(Payload::DealReceipt(DealReceipt {
@@ -280,7 +317,7 @@ async fn rate(State(s): State<AppState>, Json(r): Json<RateReq>) -> R {
     let Ok(Payload::DealReceipt(d)) = env.payload() else {
         return Err(err("not a receipt"));
     };
-    if d.buyer != s.id.public_hex() {
+    if d.buyer != s.signer()?.public_hex() {
         return Err(err("receipt names another buyer"));
     }
     s.seal(Payload::Rating(Rating {
@@ -337,4 +374,187 @@ async fn ws_loop(mut sock: WebSocket, mut rx: broadcast::Receiver<String>) {
             break;
         }
     }
+}
+
+#[derive(Deserialize, serde::Serialize, Clone)]
+struct NotifyPrefs {
+    #[serde(default = "default_on")]
+    on_block: bool,
+    #[serde(default = "default_on")]
+    on_reward: bool,
+}
+fn default_on() -> bool {
+    true
+}
+fn notify_path(dir: &std::path::Path) -> std::path::PathBuf {
+    dir.join("notify.json")
+}
+fn load_notify(dir: &std::path::Path) -> NotifyPrefs {
+    std::fs::read_to_string(notify_path(dir))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or(NotifyPrefs {
+            on_block: true,
+            on_reward: true,
+        })
+}
+
+async fn est_status(State(s): State<AppState>) -> Json<Value> {
+    let guard = s.id.lock().unwrap();
+    let (has_wallet, pseudonym, balance) = match guard.as_ref() {
+        Some(id) => {
+            let chain = s.chain.lock().unwrap();
+            (
+                true,
+                id.pseudonym(),
+                chain.balance_of_master(&id.master_bytes()),
+            )
+        }
+        None => (false, String::new(), 0),
+    };
+    drop(guard);
+    let chain = s.chain.lock().unwrap();
+    let height = chain.height;
+    let next = lc_chain::block_reward(height + 1);
+    let bits = chain.next_bits();
+    Json(json!({
+        "has_wallet": has_wallet,
+        "pseudonym": pseudonym,
+        "balance": balance,
+        "height": height,
+        "next_reward": next,
+        "bits": bits,
+        "mining": s.mining.load(Ordering::Acquire),
+        "notify": load_notify(&s.dir),
+        "operator": false,
+        "long_term_key_on_chain": false
+    }))
+}
+
+#[derive(Deserialize)]
+struct WalletReq {
+    #[serde(default)]
+    words: Option<usize>,
+}
+async fn wallet_create(State(s): State<AppState>, Json(r): Json<WalletReq>) -> R {
+    if s.id.lock().unwrap().is_some() {
+        return Err(err("a wallet already exists on this device"));
+    }
+    let words = r.words.unwrap_or(24);
+    let dir = s.dir.clone();
+    let mnemonic =
+        tokio::task::spawn_blocking(move || crate::create_unencrypted_wallet(&dir, words))
+            .await
+            .map_err(err)?
+            .map_err(err)?;
+    let id = crate::load_id(&s.dir).map_err(err)?;
+    let pseudonym = id.pseudonym();
+    let pq = id.pq_public_hex();
+    *s.id.lock().unwrap() = Some(Arc::new(id));
+    Ok(Json(json!({
+        "words": mnemonic,
+        "pseudonym": pseudonym,
+        "ml_dsa_65": pq,
+        "shown_once": true
+    })))
+}
+
+impl AppState {
+    pub async fn mine_one(&self, bits: Option<u32>) -> Result<Value, String> {
+        let id = self
+            .id
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or("no wallet; create one first")?;
+        let bits = {
+            let chain = self.chain.lock().unwrap();
+            bits.unwrap_or_else(|| chain.next_bits())
+                .clamp(lc_chain::MIN_BITS, lc_chain::MAX_BITS)
+        };
+        let master = id.master_bytes();
+        let snap = self.chain.lock().unwrap().clone();
+        let started = std::time::Instant::now();
+        let block = tokio::task::spawn_blocking(move || {
+            let parent = snap.blocks.last().map(|b| b.header.time).unwrap_or(0);
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            snap.mine_on_tip(&master, bits, now.max(parent.saturating_add(1)))
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+        let reward = block.coinbase.value;
+        let hashes = block.header.nonce.saturating_add(1);
+        let mut chain = self.chain.lock().unwrap();
+        if block.header.prev != chain.tip_hash {
+            return Err("tip moved; try again".into());
+        }
+        chain.append(block).map_err(|e| e.to_string())?;
+        let height = chain.height;
+        let balance = chain.balance_of_master(&master);
+        chain.save(&self.dir).map_err(|e| e.to_string())?;
+        drop(chain);
+        let body = json!({
+            "kind": "block",
+            "height": height,
+            "reward": reward,
+            "balance": balance,
+            "hashes": hashes,
+            "ms": started.elapsed().as_millis() as u64
+        });
+        let prefs = load_notify(&self.dir);
+        if prefs.on_block || (prefs.on_reward && reward > 0) {
+            let _ = self.events.send(body.to_string());
+        }
+        Ok(body)
+    }
+}
+
+#[derive(Deserialize)]
+struct MineReq {
+    #[serde(default)]
+    bits: Option<u32>,
+}
+async fn mine_once(State(s): State<AppState>, Json(r): Json<MineReq>) -> R {
+    s.mine_one(r.bits).await.map(Json).map_err(err)
+}
+async fn mine_start(State(s): State<AppState>) -> R {
+    if s.signer().is_err() {
+        return Err(err("no wallet; create one first"));
+    }
+    if s.mining.swap(true, Ordering::AcqRel) {
+        return Ok(Json(json!({"mining": true, "already": true})));
+    }
+    let worker = s.clone();
+    tokio::spawn(async move {
+        while worker.mining.load(Ordering::Acquire) {
+            if let Err(e) = worker.mine_one(None).await {
+                let _ = worker
+                    .events
+                    .send(json!({"kind":"mine_error","error": e}).to_string());
+                break;
+            }
+        }
+        worker.mining.store(false, Ordering::Release);
+    });
+    Ok(Json(json!({"mining": true})))
+}
+async fn mine_stop(State(s): State<AppState>) -> Json<Value> {
+    s.mining.store(false, Ordering::Release);
+    Json(json!({"mining": false}))
+}
+async fn notify_get(State(s): State<AppState>) -> Json<Value> {
+    Json(serde_json::to_value(load_notify(&s.dir)).unwrap_or(json!({})))
+}
+async fn notify_set(State(s): State<AppState>, Json(prefs): Json<NotifyPrefs>) -> R {
+    let path = notify_path(&s.dir);
+    let data = serde_json::to_string_pretty(&prefs).map_err(err)?;
+    tokio::task::spawn_blocking(move || std::fs::write(path, data))
+        .await
+        .map_err(err)?
+        .map_err(err)?;
+    Ok(Json(serde_json::to_value(prefs).map_err(err)?))
 }

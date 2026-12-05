@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>کیف‌پول EST</title>
+  <link rel="stylesheet" href="/css/app.css">
+  <style>input[type="checkbox"] { width: auto; min-height: 0; }</style>
+</head>
+<body>
+  <p><a href="/">بازار</a></p>
+  <h1>کیف‌پول و ماین EST</h1>
+  <p class="legal">
+    پاداش هر بلاک فقط به یک کلید یک‌بارمصرف می‌رسد که از دانهٔ همین دستگاه ساخته می‌شود.
+    کلید بلندمدت روی بلاک نوشته نمی‌شود. سهم اپراتور، نام، و گزارش به جایی وجود ندارد.
+    این هنوز مونرو نیست: مبلغ بلاک دیده می‌شود و امضای حلقه‌ای ندارد.
+    یک ماینرِ تنها بین جمعیت پنهان نمی‌شود.
+  </p>
+  <section class="card stack">
+    <p>موجودی: <strong id="bal">…</strong> EST</p>
+    <p class="muted">ارتفاع <span id="height">…</span> · پاداش بعدی <span id="next">…</span> · سختی <span id="bits">…</span> بیت</p>
+    <p class="muted">نام مستعار محلی: <code id="pseudo">—</code></p>
+    <div class="row">
+      <button type="button" id="create">ساخت کیف‌پول ۲۴کلمه‌ای</button>
+      <button type="button" id="once">ماین یک بلاک</button>
+      <button type="button" class="secondary" id="toggle">شروع ماین</button>
+    </div>
+    <p id="status" class="muted" aria-live="polite"></p>
+  </section>
+  <section class="card stack">
+    <h2>آگاه‌سازی روی همین دستگاه</h2>
+    <label><input id="on-block" type="checkbox" checked> وقتی بلاک پیدا شد</label>
+    <label><input id="on-reward" type="checkbox" checked> وقتی EST به کیف‌پول نشست</label>
+    <div class="row">
+      <button type="button" class="secondary" id="allow">اجازهٔ اعلان مرورگر</button>
+      <button type="button" class="secondary" id="save-notify">ذخیره</button>
+    </div>
+    <ul id="log"></ul>
+  </section>
+  <pre id="words" class="card" hidden></pre>
+  <script>
+    const $ = (id) => document.getElementById(id);
+    const log = (text) => {
+      const li = document.createElement("li");
+      li.textContent = text;
+      $("log").prepend(li);
+    };
+    async function api(path, body) {
+      const res = await fetch(path, body === undefined ? undefined : {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body)
+      });
+      const text = await res.text();
+      let data = text;
+      try { data = JSON.parse(text); } catch (_) {}
+      if (!res.ok) throw new Error(typeof data === "string" ? data : JSON.stringify(data));
+      return data;
+    }
+    function noteBlock(data) {
+      log(`بلاک ${data.height} · +${data.reward} EST · موجودی ${data.balance}`);
+      const prefsOn = $("on-block").checked || $("on-reward").checked;
+      if (prefsOn && Notification.permission === "granted") {
+        new Notification("EST", { body: `+${data.reward} در بلاک ${data.height}` });
+      }
+    }
+    async function refresh() {
+      const s = await api("/api/est");
+      $("bal").textContent = s.balance;
+      $("height").textContent = s.height;
+      $("next").textContent = s.next_reward;
+      $("bits").textContent = s.bits;
+      $("pseudo").textContent = s.pseudonym || "هنوز ساخته نشده";
+      $("on-block").checked = s.notify.on_block;
+      $("on-reward").checked = s.notify.on_reward;
+      $("toggle").textContent = s.mining ? "توقف ماین" : "شروع ماین";
+      $("toggle").dataset.on = s.mining ? "1" : "0";
+      $("create").disabled = s.has_wallet;
+    }
+    $("create").onclick = async () => {
+      $("status").textContent = "در حال ساخت…";
+      try {
+        const w = await api("/api/wallet", { words: 24 });
+        $("words").hidden = false;
+        $("words").textContent = "این کلمه‌ها فقط یک بار نشان داده می‌شوند. آن‌ها را روی کاغذ بنویس. به هیچ جا فرستاده نشدند.\n\n" + w.words;
+        log("کیف‌پول ساخته شد");
+        await refresh();
+      } catch (e) { $("status").textContent = String(e.message || e); }
+    };
+    $("once").onclick = async () => {
+      $("status").textContent = "در حال ماین…";
+      try {
+        const b = await api("/api/mine", {});
+        noteBlock(b);
+        $("status").textContent = "بلاک ثبت شد";
+        await refresh();
+      } catch (e) { $("status").textContent = String(e.message || e); }
+    };
+    $("toggle").onclick = async () => {
+      const on = $("toggle").dataset.on === "1";
+      await api(on ? "/api/mine/stop" : "/api/mine/start", {});
+      await refresh();
+    };
+    $("allow").onclick = async () => {
+      if (!("Notification" in window)) { $("status").textContent = "این مرورگر اعلان ندارد"; return; }
+      const perm = await Notification.requestPermission();
+      $("status").textContent = perm === "granted" ? "اعلان روشن است" : "اعلان اجازه نگرفت";
+    };
+    $("save-notify").onclick = async () => {
+      await api("/api/notify", { on_block: $("on-block").checked, on_reward: $("on-reward").checked });
+      $("status").textContent = "آگاه‌سازی ذخیره شد";
+    };
+    const ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws");
+    ws.onmessage = (ev) => {
+      let data; try { data = JSON.parse(ev.data); } catch { return; }
+      if (data.kind === "block") { noteBlock(data); refresh(); }
+      if (data.kind === "mine_error") { $("status").textContent = data.error; refresh(); }
+    };
+    refresh().catch((e) => { $("status").textContent = String(e.message || e); });
+  </script>
+</body>
+</html>

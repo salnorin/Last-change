@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Zero-value TESTNET genesis and local chain tip. Coinbase value is always 0."
+description = "Testnet chain. Genesis burn is unspendable. Later blocks pay only the miner."
 [lib]
 name = "lc_chain"
 [[bin]]

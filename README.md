@@ -25,7 +25,7 @@
 ## Roadmap (not implemented yet)
 - 🔜 A ZK layer (STARK) for anonymous ratings and governance votes
 - 🔜 An Android app (Rust core via uniffi) and a web3 front end that signs with the user's own key ([docs/CLIENTS.md](docs/CLIENTS.md))
-- 🚫 **EST token:** an optional mined test unit. **Design only, not implemented, no value** ([docs/FUTURE_POW_TOKEN.md](docs/FUTURE_POW_TOKEN.md)).
+- **EST miner (local):** each block pays 50 EST, halving every 525,600 blocks, only to a one-time key derived from the miner's own seed. The long-term key is not written on the block. There is no operator output. Amounts are still public and there is no ring signature, so this is not Monero. Open `lastchange serve` and visit `/wallet`. Design notes: [docs/FUTURE_POW_TOKEN.md](docs/FUTURE_POW_TOKEN.md).
 - 🚫 **Monero / delisted-asset atomic swaps:** **design only, not implemented.** They need legal review first.
 
 ## Quick start
